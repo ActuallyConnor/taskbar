@@ -1,8 +1,9 @@
-import { app, BrowserWindow, ipcMain, Notification, safeStorage, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, Menu, Notification, safeStorage, shell } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import { applyMoves, approve, changes, comment, details, fetchBoard, findLine, note, reply, resolve } from './gitlab.js'
 import { ask, chatCardId, chatKey, explainPrompt, parseComments, postPrompt, reviewPrompt } from './reviewer.js'
+import { forPage, merge, withDefaults } from './settings.js'
 import { execFileSync } from 'node:child_process'
 
 // keep the data folder named after the package, so the rename does not lose the saved token and reviews
@@ -28,21 +29,27 @@ if (dev) {
 
 const configPath = () => path.join(app.getPath('userData'), 'config.json')
 
-function loadConfig() {
-  try {
-    const { host, token } = JSON.parse(fs.readFileSync(configPath(), 'utf8'))
-    return { host, token: safeStorage.decryptString(Buffer.from(token, 'base64')) }
-  } catch {
-    return null
-  }
+// All of the settings, with the token decrypted. See settings.js for the defaults.
+function loadSettings() {
+  let saved
+  try { saved = JSON.parse(fs.readFileSync(configPath(), 'utf8')) } catch { saved = null }
+  let token = ''
+  try { if (saved?.token) token = safeStorage.decryptString(Buffer.from(saved.token, 'base64')) } catch {}
+  return withDefaults({ ...saved, token })
 }
 
-function saveConfig({ host, token }) {
-  const url = new URL(host)
-  if (url.protocol !== 'https:') throw new Error('Host must use https://')
-  if (!token?.trim()) throw new Error('Token is required')
-  const encrypted = safeStorage.encryptString(token.trim()).toString('base64')
-  fs.writeFileSync(configPath(), JSON.stringify({ host: url.origin, token: encrypted }), { mode: 0o600 })
+// Just the GitLab credentials, or null when the app has no token yet.
+function loadConfig() {
+  const { host, token } = loadSettings()
+  return token ? { host, token } : null
+}
+
+// Saves the page's changes. An empty token means "keep the saved one"; see settings.js.
+function saveSettings(patch) {
+  const next = merge(loadSettings(), patch)
+  const token = safeStorage.encryptString(next.token).toString('base64')
+  fs.writeFileSync(configPath(), JSON.stringify({ ...next, token }), { mode: 0o600 })
+  return next
 }
 
 let win
@@ -89,7 +96,8 @@ function push(card, title) {
   // ponytail: keep the last 100; older ones drop off
   notifications = [{ id: crypto.randomUUID(), mrId: card.id, title, body, at: new Date().toISOString() }, ...notifications].slice(0, 100)
   sendNotifications()
-  const n = new Notification({ title, body })
+  // silent is the macOS notification sound; "Audible notifications" in Settings turns it on
+  const n = new Notification({ title, body, silent: !loadSettings().sound })
   n.on('click', () => openMr(card.id))
   n.show()
   app.dock?.bounce() // one jump in the Dock; macOS skips it when the app is already in front
@@ -130,7 +138,8 @@ async function load() {
     if (gone.length) (gone.forEach(k => chats.delete(k)), sendChats())
     state = { board, fetchedAt: new Date().toISOString() }
   } catch (e) {
-    state = { ...state, error: e.message }
+    // a token is saved, so this is a failed load, not a missing setup: the page must not stay on Settings
+    state = { ...state, needsConfig: false, error: e.message }
   }
   return state
 }
@@ -148,10 +157,16 @@ const mrId = ({ projectId, iid }) => {
 let inflight
 const refresh = () => (inflight ??= load().finally(() => (inflight = null))).then(s => (win?.webContents.send('state', s), s))
 
-ipcMain.handle('config:get', () => ({ host: loadConfig()?.host ?? 'https://gitlab.com' }))
-ipcMain.handle('config:save', (_e, c) => {
-  saveConfig(c)
-  seen = null
+const sendSettings = () => win?.webContents.send('settings', forPage(loadSettings()))
+
+ipcMain.handle('settings:get', () => forPage(loadSettings()))
+ipcMain.handle('settings:save', (_e, patch) => {
+  const before = loadConfig()
+  saveSettings(patch)
+  sendSettings()
+  const after = loadConfig()
+  // a new token or host means a different board; do not notify for everything on it
+  if (before?.host !== after.host || before?.token !== after.token) seen = null
   return refresh()
 })
 ipcMain.handle('refresh', refresh)
@@ -231,14 +246,19 @@ ipcMain.handle('notifications:clear', (_e, id) => {
 })
 
 const chatKind = k => { if (!['review', 'explain'].includes(k)) throw new Error('Bad chat'); return k }
+const NAME = { claude: 'Claude', codex: 'Codex' }
+const chatProvider = p => {
+  if (!NAME[p]) throw new Error('Bad provider')
+  if (!loadSettings()[p]) throw new Error(`${NAME[p]} is turned off in Settings`)
+  return p
+}
 
 ipcMain.handle('chat:get', () => Object.fromEntries(chats))
 ipcMain.handle('chat:start', (_e, mr, kind, provider) => {
   const c = cardFor(mr)
-  if (!['claude', 'codex'].includes(provider)) throw new Error('Bad provider')
   const key = chatKey(c.id, chatKind(kind))
   if (chats.get(key)?.busy) return
-  chats.set(key, { provider, messages: [], busy: false })
+  chats.set(key, { provider: chatProvider(provider), messages: [], busy: false })
   turn(c, kind, START[kind](c.url))
 })
 ipcMain.handle('chat:cancel', (_e, mr, kind) => running.get(chatKey(cardFor(mr).id, chatKind(kind)))?.abort())
@@ -282,8 +302,32 @@ ipcMain.handle('review:post', (_e, mr) => {
 
 const icon = path.join(import.meta.dirname, 'icon.png')
 
+const openSettings = () => (win.show(), win.focus(), win.webContents.send('settings:open'))
+
+// The default menu has no Settings item, so build our own. Everything else is the stock menu, so
+// Cmd+C, Cmd+R and the window commands keep working.
+const settingsItem = { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: openSettings }
+const mac = process.platform === 'darwin'
+const menu = () => Menu.buildFromTemplate([
+  ...(mac ? [{ label: app.name, submenu: [
+    { role: 'about' },
+    { type: 'separator' },
+    settingsItem,
+    { type: 'separator' },
+    { role: 'services' },
+    { type: 'separator' },
+    { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
+    { type: 'separator' },
+    { role: 'quit' },
+  ] }] : [{ label: '&File', submenu: [settingsItem, { type: 'separator' }, { role: 'quit' }] }]),
+  { role: 'editMenu' },
+  { role: 'viewMenu' },
+  { role: 'windowMenu' },
+])
+
 app.whenReady().then(() => {
   app.dock?.setIcon(icon) // macOS ignores the window icon; set the Dock icon instead
+  Menu.setApplicationMenu(menu())
   win = new BrowserWindow({
     width: 1300,
     height: 800,

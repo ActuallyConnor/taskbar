@@ -10,7 +10,7 @@ import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
 import NotificationsIcon from '@mui/icons-material/Notifications'
 import {
   Alert, AppBar, Avatar, Badge, Box, Button, ButtonGroup, Card, CardActionArea, Checkbox, Chip, CircularProgress, Container, CssBaseline, Dialog,
-  DialogActions, DialogContent, DialogTitle, Divider, Drawer, FormControlLabel, IconButton, LinearProgress, List, ListItem, ListItemButton, ListItemText, Paper, Popover, Stack, Tab, Tabs, TextField,
+  DialogActions, DialogContent, DialogTitle, Divider, Drawer, FormControlLabel, IconButton, LinearProgress, List, ListItem, ListItemButton, ListItemText, Paper, Popover, Stack, Switch, Tab, Tabs, TextField,
   ThemeProvider, Toolbar, Typography, createTheme,
 } from '@mui/material'
 
@@ -82,16 +82,21 @@ const CHAT = {
 }
 const chatOf = (chats, id, kind) => chats[`${id}:${kind}`]
 
-function AiButtons({ mr, kind, chat, onError, onStarted, variant }) {
+// The AI command line tools, each of which can be turned off in Settings
+const PROVIDERS = [{ key: 'claude', name: 'Claude' }, { key: 'codex', name: 'Codex' }]
+
+function AiButtons({ mr, kind, chat, settings, onError, onStarted, variant }) {
   const [confirm, setConfirm] = useState(null) // provider waiting for "start a new one?"
   const { button, thing } = CHAT[kind]
+  const on = PROVIDERS.filter(p => settings[p.key])
   const start = provider => window.api.startChat(mr, kind, provider).then(onStarted, e => onError(`${button} failed: ${errText(e)}`))
   const click = provider => chat?.messages.length ? setConfirm(provider) : start(provider)
+  if (!on.length) return null // both turned off: nothing to start one with
   return (
     <>
       <ButtonGroup size="small" variant={variant} disabled={!!chat?.busy}>
-        <Button onClick={() => click('claude')}>{button}: Claude</Button>
-        <Button onClick={() => click('codex')}>Codex</Button>
+        {/* the first button carries the label, so one enabled provider still reads "AI review: Codex" */}
+        {on.map((p, i) => <Button key={p.key} onClick={() => click(p.key)}>{i ? p.name : `${button}: ${p.name}`}</Button>)}
       </ButtonGroup>
       <Dialog open={!!confirm} onClose={() => setConfirm(null)}>
         <DialogTitle>Start again?</DialogTitle>
@@ -251,7 +256,7 @@ function Activity({ details }) {
   return <Typography variant="body2">{comments} comments · {open} open threads</Typography>
 }
 
-function Sidebar({ mr, details, chats, onClose, onFull, onError }) {
+function Sidebar({ mr, details, chats, settings, onClose, onFull, onError }) {
   const chat = kind => mr && chatOf(chats, mr.id, kind)
   return (
     <Drawer anchor="right" open={!!mr} onClose={onClose}>
@@ -276,13 +281,13 @@ function Sidebar({ mr, details, chats, onClose, onFull, onError }) {
             <ApproveButton mr={mr} onError={onError} />
           </Stack>
           <Stack spacing={1} sx={{ alignItems: 'flex-start' }}>
-            {!chat('explain') && (
+            {!chat('explain') && (settings.claude || settings.codex) && (
               <Typography variant="caption" color="text.secondary">
                 Not sure what this MR is for? Get a plain-English explanation of its goal.
               </Typography>
             )}
-            <AiButtons mr={mr} kind="explain" chat={chat('explain')} variant="contained" onError={onError} onStarted={onFull} />
-            {!mr.mergedAt && <AiButtons mr={mr} kind="review" chat={chat('review')} onError={onError} onStarted={onFull} />}
+            <AiButtons mr={mr} kind="explain" chat={chat('explain')} settings={settings} variant="contained" onError={onError} onStarted={onFull} />
+            {!mr.mergedAt && <AiButtons mr={mr} kind="review" chat={chat('review')} settings={settings} onError={onError} onStarted={onFull} />}
           </Stack>
         </Stack>
       )}
@@ -572,7 +577,7 @@ function Changes({ mr, details, onChanged, onError }) {
   )
 }
 
-function FullView({ mr, details, chats, onError, onChanged }) {
+function FullView({ mr, details, chats, settings, onError, onChanged }) {
   const [tab, setTab] = useState('overview')
   return (
     <Box sx={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
@@ -583,12 +588,12 @@ function FullView({ mr, details, chats, onError, onChanged }) {
         </Tabs>
         <ApproveButton mr={mr} onError={onError} />
       </Stack>
-      {tab === 'files' ? <Changes mr={mr} details={details} onChanged={onChanged} onError={onError} /> : <Overview mr={mr} details={details} chats={chats} onChanged={onChanged} onError={onError} />}
+      {tab === 'files' ? <Changes mr={mr} details={details} onChanged={onChanged} onError={onError} /> : <Overview mr={mr} details={details} chats={chats} settings={settings} onChanged={onChanged} onError={onError} />}
     </Box>
   )
 }
 
-function Overview({ mr, details, chats, onChanged, onError }) {
+function Overview({ mr, details, chats, settings, onChanged, onError }) {
   const explain = chatOf(chats, mr.id, 'explain')
   const review = chatOf(chats, mr.id, 'review')
   return (
@@ -603,8 +608,8 @@ function Overview({ mr, details, chats, onChanged, onError }) {
               <Person user={mr.author} />
               <Box sx={{ flex: 1 }} />
               {(explain?.busy || review?.busy) && <CircularProgress size={18} titleAccess="AI is working on this MR" />}
-              <AiButtons mr={mr} kind="explain" chat={explain} variant={explain ? undefined : 'contained'} onError={onError} />
-              {!mr.mergedAt && <AiButtons mr={mr} kind="review" chat={review} onError={onError} />}
+              <AiButtons mr={mr} kind="explain" chat={explain} settings={settings} variant={explain ? undefined : 'contained'} onError={onError} />
+              {!mr.mergedAt && <AiButtons mr={mr} kind="review" chat={review} settings={settings} onError={onError} />}
             </Stack>
           </Box>
           {/* the explanation first: it is what you read to work out what the MR is for, before its findings or its diff */}
@@ -634,28 +639,73 @@ function Overview({ mr, details, chats, onChanged, onError }) {
   )
 }
 
-function Settings({ open, onClose }) {
-  const [host, setHost] = useState('')
+// What the page assumes until the main process says otherwise. The token itself never comes to the page;
+// hasToken only says whether one is saved, so the field can be left blank to keep it.
+const SETTINGS = { host: 'https://gitlab.com', hasToken: false, claude: true, codex: true, sound: true }
+
+function Section({ title, children }) {
+  return (
+    <Paper variant="outlined" sx={{ p: 2 }}>
+      <Typography variant="h6" gutterBottom>{title}</Typography>
+      <Stack spacing={2}>{children}</Stack>
+    </Paper>
+  )
+}
+
+// Cmd+, or the Settings button opens this instead of the board. On a new install it is the first thing you see.
+function SettingsPage({ settings, first, onClose }) {
+  const [draft, setDraft] = useState(settings)
   const [token, setToken] = useState('')
   const [error, setError] = useState(null)
-  useEffect(() => { if (open) window.api.getConfig().then(c => setHost(c.host)) }, [open])
-  const save = () => window.api.saveConfig({ host, token }).then(() => { setToken(''); setError(null); onClose() }, e => setError(e.message))
+  const [saving, setSaving] = useState(false)
+  // the saved settings arrive just after the first render, and again after a save
+  useEffect(() => setDraft(settings), [settings])
+  const set = patch => setDraft(d => ({ ...d, ...patch }))
+  const save = () => {
+    setSaving(true)
+    setError(null)
+    // an empty token keeps the saved one
+    window.api.saveSettings({ host: draft.host, token, claude: draft.claude, codex: draft.codex, sound: draft.sound })
+      .then(() => { setToken(''); onClose() }, e => setError(errText(e)))
+      .finally(() => setSaving(false))
+  }
+  const toggle = (key, label, help) => (
+    <Box>
+      <FormControlLabel label={label} control={<Switch checked={draft[key]} onChange={e => set({ [key]: e.target.checked })} />} />
+      <Typography variant="caption" color="text.secondary" component="div">{help}</Typography>
+    </Box>
+  )
   return (
-    <Dialog open={open} onClose={onClose} fullWidth>
-      <DialogTitle>GitLab connection</DialogTitle>
-      <DialogContent>
-        <Stack spacing={2} sx={{ pt: 1 }}>
+    <Box sx={{ flex: 1, overflow: 'auto' }}>
+      <Container maxWidth="sm" sx={{ py: 3 }}>
+        <Stack spacing={3}>
+          {first && <Alert severity="info">Add your GitLab URL and a personal access token to see your merge requests.</Alert>}
           {error && <Alert severity="error">{error}</Alert>}
-          <TextField label="GitLab URL" value={host} onChange={e => setHost(e.target.value)} />
-          <TextField label="Personal access token" type="password" value={token} onChange={e => setToken(e.target.value)}
-            helperText="Needs the api scope to approve (read_api can only view). It is stored encrypted on this computer." />
+          <Section title="GitLab">
+            <TextField label="GitLab URL" value={draft.host} onChange={e => set({ host: e.target.value })} />
+            <TextField label="Personal access token" type="password" value={token} onChange={e => setToken(e.target.value)}
+              placeholder={draft.hasToken ? '••••••••••••' : undefined}
+              helperText={`${draft.hasToken ? 'A token is saved; type a new one to replace it. ' : ''}Needs the api scope to approve (read_api can only view). It is stored encrypted on this computer.`} />
+          </Section>
+          <Section title="AI assistants">
+            <Typography variant="body2" color="text.secondary">
+              Reviews and explanations run the <code>claude</code> and <code>codex</code> command line tools on this computer.
+              Turn off the ones you do not use and their buttons disappear.
+            </Typography>
+            {toggle('claude', 'Claude', 'Runs claude -p with permission to call glab api only.')}
+            {toggle('codex', 'Codex', 'Runs codex exec in a sandbox that can reach the network.')}
+            {!draft.claude && !draft.codex && <Alert severity="warning">With both off, MRs cannot be reviewed or explained by AI.</Alert>}
+          </Section>
+          <Section title="Notifications">
+            {toggle('sound', 'Audible notifications', 'Play the system sound when an MR needs you or an AI chat finishes.')}
+          </Section>
+          <Stack direction="row" spacing={1} sx={{ justifyContent: 'flex-end' }}>
+            {!first && <Button onClick={onClose}>Cancel</Button>}
+            <Button variant="contained" onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</Button>
+          </Stack>
         </Stack>
-      </DialogContent>
-      <DialogActions>
-        <Button onClick={onClose}>Cancel</Button>
-        <Button variant="contained" onClick={save}>Save</Button>
-      </DialogActions>
-    </Dialog>
+      </Container>
+    </Box>
   )
 }
 
@@ -706,26 +756,36 @@ function App() {
   const [full, setFull] = useState(false)
   const [details, setDetails] = useState(null)
   const [chats, setChats] = useState({})
+  const [settings, setSettings] = useState(SETTINGS)
   const [detailsTick, setDetailsTick] = useState(0) // bump to reload threads after you comment
 
   const refresh = () => { setLoading(true); window.api.refresh().then(setState).finally(() => setLoading(false)) }
   const select = id => { setDetails(null); setFull(false); setSelectedId(id) }
   const openFull = id => { select(id); setFull(true) }
   const close = () => { setSelectedId(null); setFull(false) }
-  useEffect(() => { window.api.onState(setState); window.api.onSelect(openFull); window.api.onChats(setChats); window.api.getChats().then(setChats); refresh() }, [])
-
-  // Back/forward: each change of tab, open card or full view is a history entry; mouse buttons 4/5 walk it.
   useEffect(() => {
-    const nav = { tab, selectedId, full }
+    window.api.onState(setState)
+    window.api.onSelect(openFull)
+    window.api.onChats(setChats)
+    window.api.onSettings(setSettings)
+    window.api.onOpenSettings(() => setSettingsOpen(true)) // Settings… in the menu, or Cmd+,
+    window.api.getChats().then(setChats)
+    window.api.getSettings().then(setSettings)
+    refresh()
+  }, [])
+
+  // Back/forward: each change of tab, open card, full view or settings is a history entry; mouse buttons 4/5 walk it.
+  useEffect(() => {
+    const nav = { tab, selectedId, full, settingsOpen }
     const cur = history.state
     if (!cur) history.replaceState(nav, '')
-    else if (cur.tab !== tab || cur.selectedId !== selectedId || cur.full !== full) history.pushState(nav, '')
-  }, [tab, selectedId, full])
+    else if (Object.keys(nav).some(k => cur[k] !== nav[k])) history.pushState(nav, '')
+  }, [tab, selectedId, full, settingsOpen])
   useEffect(() => {
     const onPop = e => {
       if (!e.state) return
       if (e.state.selectedId !== selectedId) setDetails(null)
-      setTab(e.state.tab); setSelectedId(e.state.selectedId); setFull(e.state.full)
+      setTab(e.state.tab); setSelectedId(e.state.selectedId); setFull(e.state.full); setSettingsOpen(!!e.state.settingsOpen)
     }
     const onMouse = e => { if (e.button === 3) history.back(); else if (e.button === 4) history.forward() }
     window.addEventListener('popstate', onPop)
@@ -746,13 +806,20 @@ function App() {
   }, [mr?.id, state.fetchedAt, detailsTick])
 
   const alertCount = key => board?.[key].filter(c => ALERT.has(c.status)).length ?? 0
-  const showFull = full && mr
+  const first = !!state.needsConfig // no token yet: settings are the only thing to show
+  const showSettings = settingsOpen || first
+  const showFull = full && mr && !showSettings
 
   return (
     <Box sx={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
       <AppBar position="static">
         <Toolbar>
-          {showFull ? (
+          {showSettings ? (
+            <>
+              {!first && <Button color="inherit" onClick={() => setSettingsOpen(false)}>← Back</Button>}
+              <Typography variant="subtitle1" sx={{ flex: 1, mx: 2 }}>Settings</Typography>
+            </>
+          ) : showFull ? (
             <>
               <Button color="inherit" onClick={close}>← Board</Button>
               <Typography variant="subtitle1" noWrap sx={{ flex: 1, mx: 2 }}>{mr.title}</Typography>
@@ -776,12 +843,13 @@ function App() {
       {loading && <LinearProgress />}
       {state.error && <Alert severity="error">{state.error}</Alert>}
       {actionError && <Alert severity="error" onClose={() => setActionError(null)}>{actionError}</Alert>}
-      {showFull
-        ? <FullView key={mr.id} mr={mr} details={details} chats={chats} onError={setActionError} onChanged={() => setDetailsTick(t => t + 1)} />
+      {showSettings
+        ? <SettingsPage settings={settings} first={first} onClose={() => setSettingsOpen(false)} />
+        : showFull
+        ? <FullView key={mr.id} mr={mr} details={details} chats={chats} settings={settings} onError={setActionError} onChanged={() => setDetailsTick(t => t + 1)} />
         : board && tab === 'merged' ? <MergedList cards={board.merged ?? []} onSelect={select} />
         : board && <Board columns={BOARDS[tab].columns} cards={board[tab]} onSelect={select} chats={chats} onError={setActionError} />}
-      <Sidebar mr={showFull ? null : mr} details={details} chats={chats} onClose={close} onFull={() => setFull(true)} onError={setActionError} />
-      <Settings open={settingsOpen || !!state.needsConfig} onClose={() => setSettingsOpen(false)} />
+      <Sidebar mr={showFull || showSettings ? null : mr} details={details} chats={chats} settings={settings} onClose={close} onFull={() => setFull(true)} onError={setActionError} />
     </Box>
   )
 }

@@ -3,8 +3,11 @@ const { contextBridge, ipcRenderer } = require('electron')
 const mrId = ({ projectId, iid }) => ({ projectId, iid })
 
 contextBridge.exposeInMainWorld('api', {
-  getConfig: () => ipcRenderer.invoke('config:get'),
-  saveConfig: config => ipcRenderer.invoke('config:save', config),
+  // settings never include the token itself, only whether one is saved
+  getSettings: () => ipcRenderer.invoke('settings:get'),
+  saveSettings: patch => ipcRenderer.invoke('settings:save', patch),
+  onSettings: fn => ipcRenderer.on('settings', (_e, s) => fn(s)),
+  onOpenSettings: fn => ipcRenderer.on('settings:open', () => fn()),
   refresh: () => ipcRenderer.invoke('refresh'),
   details: mr => ipcRenderer.invoke('mr:details', mrId(mr)),
   changes: mr => ipcRenderer.invoke('mr:changes', mrId(mr)),

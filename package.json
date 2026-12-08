@@ -36,6 +36,7 @@
       "main.js",
       "gitlab.js",
       "reviewer.js",
+      "settings.js",
       "preload.cjs",
       "icon.png",
       "dist/**"
