@@ -4,9 +4,13 @@ import { createHash } from 'node:crypto'
 // on very long MRs your last activity can fall outside that window → shows as "To review".
 const NOTES = 'sort=desc&order_by=created_at&per_page=100'
 
+const PUSH = /^added \d+ (new )?commits?/
 const isMine = me => n => n.author.id === me.id
 const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const reRequested = me => n => n.system && new RegExp(`requested review from .*@${escape(me.username)}(?![\\w.-])`).test(n.body)
+// A comment of mine still waiting on the author. Notes carry their thread's resolved flag,
+// so no extra request is needed. ponytail: only within the 100-note window read below.
+const myOpenComment = me => n => isMine(me)(n) && n.resolvable && !n.resolved
 
 // approved = someone (you or another reviewer) has an active approval (from the approvals API, so a reset on push counts as not approved)
 export function reviewStatus(mr, notes, me, approved = false) {
@@ -14,10 +18,11 @@ export function reviewStatus(mr, notes, me, approved = false) {
   if (i === -1 && !approved) return 'To review'
   const since = i === -1 ? notes : notes.slice(0, i)
   if (approved) return since.some(reRequested(me)) ? 'Needs re-review' : 'Approved'
-  const updated = since.some(n =>
-    n.system ? /^added \d+ (new )?commits?/.test(n.body) || reRequested(me)(n) : n.author.id === mr.author.id
-  )
-  return updated ? 'Needs re-review' : 'Waiting on author'
+  // An explicit re-request is the author asking directly, so it wins over open threads
+  if (since.some(reRequested(me))) return 'Needs re-review'
+  // Commits or a reply from the author only call you back once every comment of yours is resolved
+  const updated = since.some(n => n.system ? PUSH.test(n.body) : n.author.id === mr.author.id)
+  return updated && !notes.some(myOpenComment(me)) ? 'Needs re-review' : 'Waiting on author'
 }
 
 // A card you dragged to another column stays there until GitLab shows new activity on the MR (updatedAt changes).
@@ -73,7 +78,6 @@ export const approve = (config, projectId, iid) => client(config)(`/projects/${p
 
 const where = p => p && `${p.new_path ?? p.old_path}:${p.new_line ?? p.old_line ?? ''}`
 
-const PUSH = /^added \d+ (new )?commits?/
 const unhtml = s => s.replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
 // "added 2 commits\n\n<ul><li>abc123 - Fix it</li>…</ul>" → one timeline event with the commit lines
 export const push = n => ({

@@ -30,6 +30,21 @@ test('reviewStatus', () => {
   assert.equal(reviewStatus(mr, [note(author, 'added 1 commit', true), approval], me, false), 'Needs re-review')
 })
 
+test('reviewStatus waits while a comment of mine is unresolved', () => {
+  const open = { ...note(me, 'nit'), resolvable: true, resolved: false }
+  const done = { ...note(me, 'nit'), resolvable: true, resolved: true }
+  const push = note(author, 'added 2 commits\n\n<ul>', true)
+  assert.equal(reviewStatus(mr, [push, open], me), 'Waiting on author')
+  assert.equal(reviewStatus(mr, [push, done], me), 'Needs re-review')
+  assert.equal(reviewStatus(mr, [push, done, open], me), 'Waiting on author')
+  // a reply from the author is not a call back either
+  assert.equal(reviewStatus(mr, [note(author, 'fixed'), open], me), 'Waiting on author')
+  // an explicit re-request still pulls it back
+  assert.equal(reviewStatus(mr, [note(author, 'requested review from @me', true), open], me), 'Needs re-review')
+  // my unresolvable MR-level comment holds nothing up
+  assert.equal(reviewStatus(mr, [push, note(me, 'looks good')], me), 'Needs re-review')
+})
+
 test('myStatus', () => {
   assert.equal(myStatus({ ...mr, draft: true }, [], me), 'Draft')
   assert.equal(myStatus(mr, [], me), 'In review')
