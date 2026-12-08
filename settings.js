@@ -1,7 +1,13 @@
 // Everything the Settings page can change, saved in config.json. The token is encrypted on disk (see main.js);
 // these functions work on the plain values, so they can be tested without Electron.
 
-export const DEFAULTS = { host: 'https://gitlab.com', token: '', claude: true, codex: true, sound: true }
+// The AI command line tools one of which can be the preferred reviewer
+const PROVIDERS = ['claude', 'codex']
+
+export const DEFAULTS = { host: 'https://gitlab.com', token: '', claude: true, codex: true, preferred: 'claude', sound: true }
+
+// A provider name, or the fallback when it is missing or not one we know
+const provider = (value, fallback) => PROVIDERS.includes(value) ? value : fallback
 
 // What was read from disk → full settings, filling in anything missing. Old config files only had host and token.
 export const withDefaults = saved => ({
@@ -9,6 +15,7 @@ export const withDefaults = saved => ({
   token: typeof saved?.token === 'string' ? saved.token : '',
   claude: saved?.claude ?? DEFAULTS.claude,
   codex: saved?.codex ?? DEFAULTS.codex,
+  preferred: provider(saved?.preferred, DEFAULTS.preferred),
   sound: saved?.sound ?? DEFAULTS.sound,
 })
 
@@ -20,6 +27,8 @@ export function merge(old, patch = {}) {
     token: patch.token?.trim() || old.token,
     claude: patch.claude ?? old.claude,
     codex: patch.codex ?? old.codex,
+    // kept even when that tool is turned off, so turning it back on restores the preference
+    preferred: provider(patch.preferred ?? old.preferred, old.preferred),
     sound: patch.sound ?? old.sound,
   }
   let url
@@ -30,4 +39,4 @@ export function merge(old, patch = {}) {
 }
 
 // What the page is told. The token never goes back to the page; it only needs to know one is saved.
-export const forPage = s => ({ host: s.host, hasToken: !!s.token, claude: s.claude, codex: s.codex, sound: s.sound })
+export const forPage = s => ({ host: s.host, hasToken: !!s.token, claude: s.claude, codex: s.codex, preferred: s.preferred, sound: s.sound })

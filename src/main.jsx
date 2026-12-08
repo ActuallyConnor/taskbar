@@ -10,7 +10,7 @@ import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
 import NotificationsIcon from '@mui/icons-material/Notifications'
 import {
   Alert, AppBar, Avatar, Badge, Box, Button, ButtonGroup, Card, CardActionArea, Checkbox, Chip, CircularProgress, Container, CssBaseline, Dialog,
-  DialogActions, DialogContent, DialogTitle, Divider, Drawer, FormControlLabel, IconButton, LinearProgress, List, ListItem, ListItemButton, ListItemText, Paper, Popover, Stack, Switch, Tab, Tabs, TextField,
+  DialogActions, DialogContent, DialogTitle, Divider, Drawer, FormControlLabel, IconButton, LinearProgress, List, ListItem, ListItemButton, ListItemText, Paper, Popover, Radio, RadioGroup, Stack, Switch, Tab, Tabs, TextField,
   ThemeProvider, Toolbar, Typography, createTheme,
 } from '@mui/material'
 
@@ -85,10 +85,13 @@ const chatOf = (chats, id, kind) => chats[`${id}:${kind}`]
 // The AI command line tools, each of which can be turned off in Settings
 const PROVIDERS = [{ key: 'claude', name: 'Claude' }, { key: 'codex', name: 'Codex' }]
 
+// The ones to offer, preferred first: it carries the label, so the review you usually want is the obvious button.
+const providersOn = settings => PROVIDERS.filter(p => settings[p.key]).sort((a, b) => (b.key === settings.preferred) - (a.key === settings.preferred))
+
 function AiButtons({ mr, kind, chat, settings, onError, onStarted, variant }) {
   const [confirm, setConfirm] = useState(null) // provider waiting for "start a new one?"
   const { button, thing } = CHAT[kind]
-  const on = PROVIDERS.filter(p => settings[p.key])
+  const on = providersOn(settings)
   const start = provider => window.api.startChat(mr, kind, provider).then(onStarted, e => onError(`${button} failed: ${errText(e)}`))
   const click = provider => chat?.messages.length ? setConfirm(provider) : start(provider)
   if (!on.length) return null // both turned off: nothing to start one with
@@ -641,7 +644,7 @@ function Overview({ mr, details, chats, settings, onChanged, onError }) {
 
 // What the page assumes until the main process says otherwise. The token itself never comes to the page;
 // hasToken only says whether one is saved, so the field can be left blank to keep it.
-const SETTINGS = { host: 'https://gitlab.com', hasToken: false, claude: true, codex: true, sound: true }
+const SETTINGS = { host: 'https://gitlab.com', hasToken: false, claude: true, codex: true, preferred: 'claude', sound: true }
 
 function Section({ title, children }) {
   return (
@@ -665,7 +668,7 @@ function SettingsPage({ settings, first, onClose }) {
     setSaving(true)
     setError(null)
     // an empty token keeps the saved one
-    window.api.saveSettings({ host: draft.host, token, claude: draft.claude, codex: draft.codex, sound: draft.sound })
+    window.api.saveSettings({ host: draft.host, token, claude: draft.claude, codex: draft.codex, preferred: draft.preferred, sound: draft.sound })
       .then(() => { setToken(''); onClose() }, e => setError(errText(e)))
       .finally(() => setSaving(false))
   }
@@ -694,6 +697,17 @@ function SettingsPage({ settings, first, onClose }) {
             </Typography>
             {toggle('claude', 'Claude', 'Runs claude -p with permission to call glab api only.')}
             {toggle('codex', 'Codex', 'Runs codex exec in a sandbox that can reach the network.')}
+            {draft.claude && draft.codex && (
+              <Box>
+                <Typography variant="subtitle2">Preferred reviewer</Typography>
+                <Typography variant="caption" color="text.secondary" component="div">
+                  The one offered first, so an AI review or explanation starts with it in one click.
+                </Typography>
+                <RadioGroup row value={draft.preferred} onChange={e => set({ preferred: e.target.value })}>
+                  {PROVIDERS.map(p => <FormControlLabel key={p.key} value={p.key} label={p.name} control={<Radio />} />)}
+                </RadioGroup>
+              </Box>
+            )}
             {!draft.claude && !draft.codex && <Alert severity="warning">With both off, MRs cannot be reviewed or explained by AI.</Alert>}
           </Section>
           <Section title="Notifications">
