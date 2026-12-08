@@ -63,20 +63,40 @@ function ApproveButton({ mr, onError }) {
   )
 }
 
-function ReviewButtons({ mr, review, onError, onStarted }) {
-  const [confirm, setConfirm] = useState(null) // provider waiting for "override the current review?"
-  const start = provider => window.api.startReview(mr, provider).then(onStarted, e => onError(`AI review failed: ${e.message.split('Error: ').pop()}`))
-  const click = provider => review?.messages.length ? setConfirm(provider) : start(provider)
+// The two kinds of AI chat an MR can have. "review" looks for problems; "explain" says what the MR is for.
+const CHAT = {
+  review: {
+    button: 'AI review',
+    title: 'AI review',
+    thing: 'an AI review',
+    first: 'Reviewing… this can take a few minutes.',
+    ask: 'Ask about the review',
+  },
+  explain: {
+    button: 'Explain',
+    title: 'What this MR is for',
+    thing: 'an explanation',
+    first: 'Reading the merge request and its changes… this can take a minute.',
+    ask: 'Ask a follow-up, e.g. "why was this needed?"',
+  },
+}
+const chatOf = (chats, id, kind) => chats[`${id}:${kind}`]
+
+function AiButtons({ mr, kind, chat, onError, onStarted, variant }) {
+  const [confirm, setConfirm] = useState(null) // provider waiting for "start a new one?"
+  const { button, thing } = CHAT[kind]
+  const start = provider => window.api.startChat(mr, kind, provider).then(onStarted, e => onError(`${button} failed: ${errText(e)}`))
+  const click = provider => chat?.messages.length ? setConfirm(provider) : start(provider)
   return (
     <>
-      <ButtonGroup size="small" disabled={!!review?.busy}>
-        <Button onClick={() => click('claude')}>AI review: Claude</Button>
+      <ButtonGroup size="small" variant={variant} disabled={!!chat?.busy}>
+        <Button onClick={() => click('claude')}>{button}: Claude</Button>
         <Button onClick={() => click('codex')}>Codex</Button>
       </ButtonGroup>
       <Dialog open={!!confirm} onClose={() => setConfirm(null)}>
-        <DialogTitle>Override the current review?</DialogTitle>
+        <DialogTitle>Start again?</DialogTitle>
         <DialogContent>
-          <Typography>This MR already has an AI review ({review?.provider}). A new review replaces it and its chat.</Typography>
+          <Typography>This MR already has {thing} ({chat?.provider}). A new one replaces it and its chat.</Typography>
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setConfirm(null)}>Cancel</Button>
@@ -87,33 +107,35 @@ function ReviewButtons({ mr, review, onError, onStarted }) {
   )
 }
 
-function ReviewChat({ mr, review }) {
+function AiChat({ mr, kind, chat }) {
   const [question, setQuestion] = useState('')
-  if (!review) return null
+  if (!chat) return null
   const send = e => {
     e.preventDefault()
-    window.api.askReview(mr, question)
+    window.api.askChat(mr, kind, question)
     setQuestion('')
   }
   return (
     <Paper variant="outlined" sx={{ p: 2 }}>
       <Stack spacing={2}>
         <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-          <Typography variant="h6">AI review ({review.provider})</Typography>
-          {review.busy && <CircularProgress size={18} />}
-          {review.busy && <Button size="small" onClick={() => window.api.cancelReview(mr)}>Cancel</Button>}
+          <Typography variant="h6">{CHAT[kind].title} ({chat.provider})</Typography>
+          {chat.busy && <CircularProgress size={18} />}
+          {chat.busy && <Button size="small" onClick={() => window.api.cancelChat(mr, kind)}>Cancel</Button>}
         </Stack>
-        {review.messages.map((m, i) => m.role === 'user'
+        {chat.messages.map((m, i) => m.role === 'user'
           ? <Box key={i} sx={{ p: 1, borderRadius: 1, bgcolor: 'action.hover', alignSelf: 'flex-end' }}><Typography variant="body2">{m.text}</Typography></Box>
           : <Md key={i}>{m.text}</Md>)}
-        {review.busy && <Typography variant="body2" color="text.secondary">{review.messages.length ? 'Thinking…' : 'Reviewing… this can take a few minutes.'}</Typography>}
-        {review.error && <Alert severity="error">{review.error}</Alert>}
-        {review.session && (
+        {chat.busy && <Typography variant="body2" color="text.secondary">{chat.messages.length ? 'Thinking…' : CHAT[kind].first}</Typography>}
+        {chat.error && <Alert severity="error">{chat.error}</Alert>}
+        {chat.session && (
           <Stack direction="row" spacing={1} component="form" onSubmit={send}>
-            <TextField fullWidth size="small" placeholder="Ask about the review" value={question}
-              onChange={e => setQuestion(e.target.value)} disabled={review.busy} />
-            <Button variant="contained" sx={{ flexShrink: 0 }} disabled={review.busy} onClick={() => window.api.postReview(mr)}
-              title="Post the findings as inline comments on the changed lines">Post review</Button>
+            <TextField fullWidth size="small" placeholder={CHAT[kind].ask} value={question}
+              onChange={e => setQuestion(e.target.value)} disabled={chat.busy} />
+            {kind === 'review' && (
+              <Button variant="contained" sx={{ flexShrink: 0 }} disabled={chat.busy} onClick={() => window.api.postReview(mr)}
+                title="Post the findings as inline comments on the changed lines">Post review</Button>
+            )}
           </Stack>
         )}
       </Stack>
@@ -136,14 +158,16 @@ function Reviewers({ mr, details }) {
   )
 }
 
-function MrCard({ mr, onSelect, review }) {
+function MrCard({ mr, onSelect, chats }) {
+  const review = chatOf(chats, mr.id, 'review')
+  const busy = review?.busy || chatOf(chats, mr.id, 'explain')?.busy
   return (
     <Card variant="outlined" draggable onDragStart={e => e.dataTransfer.setData('text/plain', String(mr.id))}>
       <CardActionArea onClick={() => onSelect(mr.id)} sx={{ p: 1.5 }}>
         <Stack direction="row" sx={{ justifyContent: 'space-between', alignItems: 'center' }}>
           <Typography variant="caption" color="text.secondary">{mr.ref}</Typography>
-          {review?.busy
-            ? <CircularProgress size={14} titleAccess="AI review running" />
+          {busy
+            ? <CircularProgress size={14} titleAccess="AI is working on this MR" />
             : review?.messages.length > 0 && (
               <Box title="AI reviewed" sx={{ width: 18, height: 18, borderRadius: '50%', bgcolor: 'success.main', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                 <CheckIcon sx={{ fontSize: 14, color: 'common.white' }} />
@@ -162,7 +186,7 @@ function MrCard({ mr, onSelect, review }) {
 const column = (mr, review) => mr.status === 'To review' && review?.messages.length > 0 ? 'AI reviewed' : mr.status
 
 // Drag a card to another column when the computed status is wrong. It stays there until the MR has new activity.
-function Board({ columns, cards, onSelect, reviews, onError }) {
+function Board({ columns, cards, onSelect, chats, onError }) {
   const [over, setOver] = useState(null)
   const drop = (e, col) => {
     setOver(null)
@@ -172,7 +196,7 @@ function Board({ columns, cards, onSelect, reviews, onError }) {
   return (
     <Box sx={{ display: 'flex', gap: 2, p: 2, overflowX: 'auto', flex: 1, alignItems: 'flex-start' }}>
       {columns.map(col => {
-        const items = cards.filter(c => column(c, reviews[c.id]) === col)
+        const items = cards.filter(c => column(c, chatOf(chats, c.id, 'review')) === col)
         return (
           <Paper key={col} sx={{ width: 300, flexShrink: 0, p: 1.5, bgcolor: COLOURED.has(col) ? 'warning.main' : undefined, outline: over === col ? 2 : 0, outlineColor: 'primary.main' }}
             {...(col !== 'AI reviewed' && { onDragOver: e => (e.preventDefault(), setOver(col)), onDragLeave: () => setOver(null), onDrop: e => drop(e, col) })}>
@@ -180,7 +204,7 @@ function Board({ columns, cards, onSelect, reviews, onError }) {
               <Typography variant="subtitle2">{col}</Typography>
               <Chip size="small" label={items.length} />
             </Stack>
-            <Stack spacing={1}>{items.map(mr => <MrCard key={mr.id} mr={mr} onSelect={onSelect} review={reviews[mr.id]} />)}</Stack>
+            <Stack spacing={1}>{items.map(mr => <MrCard key={mr.id} mr={mr} onSelect={onSelect} chats={chats} />)}</Stack>
           </Paper>
         )
       })}
@@ -227,7 +251,8 @@ function Activity({ details }) {
   return <Typography variant="body2">{comments} comments · {open} open threads</Typography>
 }
 
-function Sidebar({ mr, details, review, onClose, onFull, onError }) {
+function Sidebar({ mr, details, chats, onClose, onFull, onError }) {
+  const chat = kind => mr && chatOf(chats, mr.id, kind)
   return (
     <Drawer anchor="right" open={!!mr} onClose={onClose}>
       {mr && (
@@ -237,7 +262,7 @@ function Sidebar({ mr, details, review, onClose, onFull, onError }) {
             <Typography variant="h6">{mr.title}</Typography>
           </Box>
           <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-            <Chip size="small" label={column(mr, review)} color={COLOURED.has(mr.status) ? 'warning' : 'default'} />
+            <Chip size="small" label={column(mr, chat('review'))} color={COLOURED.has(mr.status) ? 'warning' : 'default'} />
             <Person user={mr.author} />
           </Stack>
           <Box>
@@ -250,7 +275,15 @@ function Sidebar({ mr, details, review, onClose, onFull, onError }) {
             <Button size="small" onClick={() => window.open(mr.url)}>Open in browser</Button>
             <ApproveButton mr={mr} onError={onError} />
           </Stack>
-          {!mr.mergedAt && <ReviewButtons mr={mr} review={review} onError={onError} onStarted={onFull} />}
+          <Stack spacing={1} sx={{ alignItems: 'flex-start' }}>
+            {!chat('explain') && (
+              <Typography variant="caption" color="text.secondary">
+                Not sure what this MR is for? Get a plain-English explanation of its goal.
+              </Typography>
+            )}
+            <AiButtons mr={mr} kind="explain" chat={chat('explain')} variant="contained" onError={onError} onStarted={onFull} />
+            {!mr.mergedAt && <AiButtons mr={mr} kind="review" chat={chat('review')} onError={onError} onStarted={onFull} />}
+          </Stack>
         </Stack>
       )}
     </Drawer>
@@ -539,7 +572,7 @@ function Changes({ mr, details, onChanged, onError }) {
   )
 }
 
-function FullView({ mr, details, review, onError, onChanged }) {
+function FullView({ mr, details, chats, onError, onChanged }) {
   const [tab, setTab] = useState('overview')
   return (
     <Box sx={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
@@ -550,12 +583,14 @@ function FullView({ mr, details, review, onError, onChanged }) {
         </Tabs>
         <ApproveButton mr={mr} onError={onError} />
       </Stack>
-      {tab === 'files' ? <Changes mr={mr} details={details} onChanged={onChanged} onError={onError} /> : <Overview mr={mr} details={details} review={review} onChanged={onChanged} onError={onError} />}
+      {tab === 'files' ? <Changes mr={mr} details={details} onChanged={onChanged} onError={onError} /> : <Overview mr={mr} details={details} chats={chats} onChanged={onChanged} onError={onError} />}
     </Box>
   )
 }
 
-function Overview({ mr, details, review, onChanged, onError }) {
+function Overview({ mr, details, chats, onChanged, onError }) {
+  const explain = chatOf(chats, mr.id, 'explain')
+  const review = chatOf(chats, mr.id, 'review')
   return (
     <Box sx={{ flex: 1, overflow: 'auto' }}>
       <Container maxWidth="md" sx={{ py: 3 }}>
@@ -563,15 +598,18 @@ function Overview({ mr, details, review, onChanged, onError }) {
           <Box>
             <Typography variant="caption" color="text.secondary">{mr.ref}</Typography>
             <Typography variant="h5" gutterBottom>{mr.title}</Typography>
-            <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+            <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
               <Chip size="small" label={column(mr, review)} color={COLOURED.has(mr.status) ? 'warning' : 'default'} />
               <Person user={mr.author} />
               <Box sx={{ flex: 1 }} />
-              {review?.busy && <CircularProgress size={18} titleAccess="AI review running" />}
-              {!mr.mergedAt && <ReviewButtons mr={mr} review={review} onError={onError} />}
+              {(explain?.busy || review?.busy) && <CircularProgress size={18} titleAccess="AI is working on this MR" />}
+              <AiButtons mr={mr} kind="explain" chat={explain} variant={explain ? undefined : 'contained'} onError={onError} />
+              {!mr.mergedAt && <AiButtons mr={mr} kind="review" chat={review} onError={onError} />}
             </Stack>
           </Box>
-          <ReviewChat mr={mr} review={review} />
+          {/* the explanation first: it is what you read to work out what the MR is for, before its findings or its diff */}
+          <AiChat mr={mr} kind="explain" chat={explain} />
+          <AiChat mr={mr} kind="review" chat={review} />
           <Box>
             <Typography variant="subtitle2" gutterBottom>Reviewers</Typography>
             <Reviewers mr={mr} details={details} />
@@ -667,14 +705,14 @@ function App() {
   const [selectedId, setSelectedId] = useState(null)
   const [full, setFull] = useState(false)
   const [details, setDetails] = useState(null)
-  const [reviews, setReviews] = useState({})
+  const [chats, setChats] = useState({})
   const [detailsTick, setDetailsTick] = useState(0) // bump to reload threads after you comment
 
   const refresh = () => { setLoading(true); window.api.refresh().then(setState).finally(() => setLoading(false)) }
   const select = id => { setDetails(null); setFull(false); setSelectedId(id) }
   const openFull = id => { select(id); setFull(true) }
   const close = () => { setSelectedId(null); setFull(false) }
-  useEffect(() => { window.api.onState(setState); window.api.onSelect(openFull); window.api.onReviews(setReviews); window.api.getReviews().then(setReviews); refresh() }, [])
+  useEffect(() => { window.api.onState(setState); window.api.onSelect(openFull); window.api.onChats(setChats); window.api.getChats().then(setChats); refresh() }, [])
 
   // Back/forward: each change of tab, open card or full view is a history entry; mouse buttons 4/5 walk it.
   useEffect(() => {
@@ -739,10 +777,10 @@ function App() {
       {state.error && <Alert severity="error">{state.error}</Alert>}
       {actionError && <Alert severity="error" onClose={() => setActionError(null)}>{actionError}</Alert>}
       {showFull
-        ? <FullView key={mr.id} mr={mr} details={details} review={reviews[mr.id]} onError={setActionError} onChanged={() => setDetailsTick(t => t + 1)} />
+        ? <FullView key={mr.id} mr={mr} details={details} chats={chats} onError={setActionError} onChanged={() => setDetailsTick(t => t + 1)} />
         : board && tab === 'merged' ? <MergedList cards={board.merged ?? []} onSelect={select} />
-        : board && <Board columns={BOARDS[tab].columns} cards={board[tab]} onSelect={select} reviews={reviews} onError={setActionError} />}
-      <Sidebar mr={showFull ? null : mr} details={details} review={mr && reviews[mr.id]} onClose={close} onFull={() => setFull(true)} onError={setActionError} />
+        : board && <Board columns={BOARDS[tab].columns} cards={board[tab]} onSelect={select} chats={chats} onError={setActionError} />}
+      <Sidebar mr={showFull ? null : mr} details={details} chats={chats} onClose={close} onFull={() => setFull(true)} onError={setActionError} />
       <Settings open={settingsOpen || !!state.needsConfig} onClose={() => setSettingsOpen(false)} />
     </Box>
   )

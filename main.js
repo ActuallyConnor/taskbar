@@ -2,7 +2,7 @@ import { app, BrowserWindow, ipcMain, Notification, safeStorage, shell } from 'e
 import fs from 'node:fs'
 import path from 'node:path'
 import { applyMoves, approve, changes, comment, details, fetchBoard, findLine, note, reply, resolve } from './gitlab.js'
-import { ask, parseComments, postPrompt, reviewPrompt } from './reviewer.js'
+import { ask, chatCardId, chatKey, explainPrompt, parseComments, postPrompt, reviewPrompt } from './reviewer.js'
 import { execFileSync } from 'node:child_process'
 
 // keep the data folder named after the package, so the rename does not lose the saved token and reviews
@@ -48,23 +48,26 @@ function saveConfig({ host, token }) {
 let win
 let state = {}
 
-// AI review chats, keyed by card id. They live here (not in the page) so they keep running when the page reloads,
-// and are saved to disk so they come back after a restart. The CLIs keep their own sessions, so follow-ups still work.
-const reviewsPath = () => path.join(app.getPath('userData'), 'reviews.json')
-function loadReviews() {
+// AI chats about an MR, keyed by chatKey (card id + kind). They live here (not in the page) so they keep running when
+// the page reloads, and are saved to disk so they come back after a restart. The CLIs keep their own sessions, so
+// follow-ups still work. ponytail: the file keeps the name reviews.json so reviews saved by older versions are not lost.
+const chatsPath = () => path.join(app.getPath('userData'), 'reviews.json')
+function loadChats() {
   try {
-    const saved = JSON.parse(fs.readFileSync(reviewsPath(), 'utf8'))
-    // a turn that was running when the app quit is gone; say so instead of spinning forever
-    return new Map(Object.entries(saved).map(([id, r]) =>
-      [Number(id), { ...r, busy: false, error: r.busy ? 'Stopped when the app quit. Try again.' : r.error }]))
+    const saved = JSON.parse(fs.readFileSync(chatsPath(), 'utf8'))
+    return new Map(Object.entries(saved).map(([key, r]) => [
+      key.includes(':') ? key : chatKey(key, 'review'), // chats saved before explanations existed were all reviews
+      // a turn that was running when the app quit is gone; say so instead of spinning forever
+      { ...r, busy: false, error: r.busy ? 'Stopped when the app quit. Try again.' : r.error },
+    ]))
   } catch {
     return new Map()
   }
 }
-const reviews = loadReviews()
-function sendReviews() {
-  fs.writeFileSync(reviewsPath(), JSON.stringify(Object.fromEntries(reviews)), { mode: 0o600 })
-  win?.webContents.send('reviews', Object.fromEntries(reviews))
+const chats = loadChats()
+function sendChats() {
+  fs.writeFileSync(chatsPath(), JSON.stringify(Object.fromEntries(chats)), { mode: 0o600 })
+  win?.webContents.send('chats', Object.fromEntries(chats))
 }
 // Past notifications, newest first, saved to disk so the list survives a restart.
 const notificationsPath = () => path.join(app.getPath('userData'), 'notifications.json')
@@ -92,6 +95,9 @@ function push(card, title) {
   app.dock?.bounce() // one jump in the Dock; macOS skips it when the app is already in front
 }
 
+// every card the page can open, so a merged MR can still be explained
+const allCards = board => [...board.reviewing, ...board.mine, ...(board.merged ?? [])]
+
 let seen = null // status of each card at the last load; null until first load so startup does not spam
 
 function notify(board) {
@@ -118,10 +124,10 @@ async function load() {
     const left = [...moves.keys()].filter(id => !ids.has(id))
     if (stale.length || left.length) ([...stale, ...left].forEach(id => moves.delete(id)), saveMoves())
     notify(board)
-    // drop chats for MRs that left the board (merged or closed)
-    const onBoard = new Set([...board.reviewing, ...board.mine].map(c => c.id))
-    const gone = [...reviews.keys()].filter(id => !onBoard.has(id) && !reviews.get(id).busy)
-    if (gone.length) (gone.forEach(id => reviews.delete(id)), sendReviews())
+    // drop chats for MRs that left the board (closed, or merged so long ago they fell off the Merged tab)
+    const onBoard = new Set(allCards(board).map(c => c.id))
+    const gone = [...chats.keys()].filter(k => !onBoard.has(chatCardId(k)) && !chats.get(k).busy)
+    if (gone.length) (gone.forEach(k => chats.delete(k)), sendChats())
     state = { board, fetchedAt: new Date().toISOString() }
   } catch (e) {
     state = { ...state, error: e.message }
@@ -184,21 +190,26 @@ ipcMain.handle('mr:approve', async (_e, mr) => {
 
 const cardFor = mr => {
   const [projectId, iid] = mrId(mr)
-  const c = state.board && [...state.board.reviewing, ...state.board.mine].find(c => c.projectId === projectId && c.iid === iid)
+  const c = state.board && allCards(state.board).find(c => c.projectId === projectId && c.iid === iid)
   if (!c) throw new Error('MR not on the board')
   return c
 }
 
-const running = new Map() // card id → AbortController of the review turn in flight (kept out of reviews: it cannot go over IPC)
+const running = new Map() // chatKey → AbortController of the turn in flight (kept out of chats: it cannot go over IPC)
+
+// the first prompt of each kind of chat, and what its notification says when the turn ends
+const START = { review: reviewPrompt, explain: explainPrompt }
+const DONE = { review: ['AI review finished', 'AI review failed'], explain: ['Explanation ready', 'Explanation failed'] }
 
 // after (optional) turns the AI's reply into the text shown in the chat
-function turn(card, prompt, after) {
-  const r = reviews.get(card.id)
+function turn(card, kind, prompt, after) {
+  const key = chatKey(card.id, kind)
+  const r = chats.get(key)
   const ctl = new AbortController()
-  running.set(card.id, ctl)
+  running.set(key, ctl)
   r.busy = true
   r.error = null
-  sendReviews()
+  sendChats()
   ask(r.provider, prompt, r.session, ctl.signal)
     .then(async ({ session, text }) => {
       r.session = session
@@ -206,10 +217,10 @@ function turn(card, prompt, after) {
     })
     .catch(e => { r.error = ctl.signal.aborted ? 'Cancelled.' : e.message })
     .finally(() => {
-      running.delete(card.id)
+      running.delete(key)
       r.busy = false
-      sendReviews()
-      if (!ctl.signal.aborted) push(card, r.error ? 'AI review failed' : 'AI review finished')
+      sendChats()
+      if (!ctl.signal.aborted) push(card, DONE[kind][r.error ? 1 : 0])
     })
 }
 
@@ -219,21 +230,24 @@ ipcMain.handle('notifications:clear', (_e, id) => {
   sendNotifications()
 })
 
-ipcMain.handle('review:get', () => Object.fromEntries(reviews))
-ipcMain.handle('review:start', (_e, mr, provider) => {
+const chatKind = k => { if (!['review', 'explain'].includes(k)) throw new Error('Bad chat'); return k }
+
+ipcMain.handle('chat:get', () => Object.fromEntries(chats))
+ipcMain.handle('chat:start', (_e, mr, kind, provider) => {
   const c = cardFor(mr)
   if (!['claude', 'codex'].includes(provider)) throw new Error('Bad provider')
-  if (reviews.get(c.id)?.busy) return
-  reviews.set(c.id, { provider, messages: [], busy: false })
-  turn(c, reviewPrompt(c.url))
+  const key = chatKey(c.id, chatKind(kind))
+  if (chats.get(key)?.busy) return
+  chats.set(key, { provider, messages: [], busy: false })
+  turn(c, kind, START[kind](c.url))
 })
-ipcMain.handle('review:cancel', (_e, mr) => running.get(cardFor(mr).id)?.abort())
-ipcMain.handle('review:ask', (_e, mr, question) => {
+ipcMain.handle('chat:cancel', (_e, mr, kind) => running.get(chatKey(cardFor(mr).id, chatKind(kind)))?.abort())
+ipcMain.handle('chat:ask', (_e, mr, kind, question) => {
   const c = cardFor(mr)
-  const r = reviews.get(c.id)
+  const r = chats.get(chatKey(c.id, chatKind(kind)))
   if (!r || r.busy || !r.session || !question?.trim()) return
   r.messages.push({ role: 'user', text: question.trim() })
-  turn(c, question.trim())
+  turn(c, kind, question.trim())
 })
 
 // Ask the AI for its findings as JSON, then post each one as an inline comment on its diff line.
@@ -260,10 +274,10 @@ async function postComments(card, text) {
 }
 ipcMain.handle('review:post', (_e, mr) => {
   const c = cardFor(mr)
-  const r = reviews.get(c.id)
+  const r = chats.get(chatKey(c.id, 'review'))
   if (!r || r.busy || !r.session) return
   r.messages.push({ role: 'user', text: 'Post review' })
-  turn(c, postPrompt, text => postComments(c, text))
+  turn(c, 'review', postPrompt, text => postComments(c, text))
 })
 
 const icon = path.join(import.meta.dirname, 'icon.png')

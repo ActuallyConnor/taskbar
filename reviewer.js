@@ -1,6 +1,11 @@
 import { spawn } from 'node:child_process'
 import os from 'node:os'
 
+// An MR can have one chat of each kind at a time: 'review' (the code review) and 'explain' (the plain-English
+// explanation). This key keeps them apart on disk, over IPC and in the page.
+export const chatKey = (id, kind) => `${id}:${kind}`
+export const chatCardId = key => Number(String(key).split(':')[0])
+
 export const reviewPrompt = url => `Act as a senior software engineer conducting a thorough, pragmatic code review.
 Analyze the provided code changes and focus strictly on:
 1. Potential bugs, logic errors, or null/boundary dereferences
@@ -19,6 +24,34 @@ Rules:
 - Do not report a finding that a person or bot already raised in a discussion, even if they used different words. If you have something new to add to an existing point, say which thread it belongs to.
 - If no critical or major issues are found, explicitly state that the code is clean and safe to merge.
 - Conclude with a 3-bullet summary: What changed, core risk level, and main recommendation.
+${url}
+Use the gl api (the \`glab api\` command) to read the merge request and its diff. Only read; do not change anything in GitLab.`
+
+export const explainPrompt = url => `Explain this merge request to a teammate who has never seen it and does not know this codebase.
+Write for a person in a hurry: plain English, short sentences, no jargon. This is not a code review, so do not judge the code, praise it or suggest fixes.
+
+Use exactly these headings:
+
+## In one sentence
+What this merge request does, in one sentence someone could repeat in a stand-up.
+
+## Why
+The problem, bug or request behind it: what was wrong, missing or painful before, and what the author is trying to achieve. Explain the goal in terms of what people using the product or the code can now do, not in terms of classes and functions. If nothing states the reason, give the most likely one and say plainly that it is your guess.
+
+## How it works now
+The new behaviour as a short story: someone does this, then that happens. 3-6 sentences, walking the main path from start to finish.
+
+## What changed
+One bullet per meaningful part of the change, in the order someone should read them. Each bullet starts with the file or area in bold, then one plain sentence on what it now does and why that is needed. Put the noise (renames, moved code, generated files, lock files, fixtures) together in one last bullet.
+
+## Worth knowing
+Up to 4 bullets: anything surprising, a decision that could easily have gone the other way, something the MR deliberately does not do, or the part a reviewer should look at hardest. Leave the heading out if there is nothing real to say.
+
+Rules:
+- Spell out every acronym, internal name and domain term the first time you use it.
+- Do not paste diffs or blocks of code; short inline \`names\` are fine.
+- Say "I could not tell" instead of guessing quietly.
+- Read the description, the discussions and the whole diff before writing. The description can be empty, stale or wrong, so trust the diff over it.
 ${url}
 Use the gl api (the \`glab api\` command) to read the merge request and its diff. Only read; do not change anything in GitLab.`
 

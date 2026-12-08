@@ -1,6 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parse, parseComments } from './reviewer.js'
+import { chatCardId, chatKey, parse, parseComments } from './reviewer.js'
+
+test('chat keys', () => {
+  assert.equal(chatKey(42, 'explain'), '42:explain')
+  assert.equal(chatCardId(chatKey(42, 'review')), 42)
+  // keys saved before explanations existed are the bare card id
+  assert.equal(chatCardId('42'), 42)
+})
 
 test('parse claude', () => {
   assert.deepEqual(parse('claude', '{"session_id":"s1","result":"ok"}'), { session: 's1', text: 'ok' })
