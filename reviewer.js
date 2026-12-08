@@ -6,6 +6,35 @@ import os from 'node:os'
 export const chatKey = (id, kind) => `${id}:${kind}`
 export const chatCardId = key => Number(String(key).split(':')[0])
 
+// Runs jobs one at a time, oldest first, so a batch of automatic reviews does not start a CLI for every MR at once.
+// Each job waits under a key, and can be dropped while it waits. run(item) does the work; it may return a promise.
+export function queue(run) {
+  const waiting = [] // [key, item] pairs, oldest first
+  let running = false
+  function next() {
+    if (running || !waiting.length) return
+    const [, item] = waiting.shift()
+    running = true
+    const done = () => { running = false; next() }
+    Promise.resolve().then(() => run(item)).then(done, done)
+  }
+  return {
+    keys: () => waiting.map(([key]) => key),
+    // Queues an item, unless something is already waiting under that key.
+    add(key, item) {
+      if (waiting.some(([k]) => k === key)) return
+      waiting.push([key, item])
+      next()
+    },
+    // Takes an item out before it starts. false when nothing is waiting under that key (never queued, or running now).
+    drop(key) {
+      const i = waiting.findIndex(([k]) => k === key)
+      if (i !== -1) waiting.splice(i, 1)
+      return i !== -1
+    },
+  }
+}
+
 export const reviewPrompt = url => `Act as a senior software engineer conducting a thorough, pragmatic code review.
 Analyze the provided code changes and focus strictly on:
 1. Potential bugs, logic errors, or null/boundary dereferences

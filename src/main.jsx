@@ -88,6 +88,9 @@ const PROVIDERS = [{ key: 'claude', name: 'Claude' }, { key: 'codex', name: 'Cod
 // The ones to offer, preferred first: it carries the label, so the review you usually want is the obvious button.
 const providersOn = settings => PROVIDERS.filter(p => settings[p.key]).sort((a, b) => (b.key === settings.preferred) - (a.key === settings.preferred))
 
+// The one an automatic review uses, or undefined when both are off. Mirrors reviewer() in settings.js.
+const autoReviewer = settings => providersOn(settings)[0]
+
 function AiButtons({ mr, kind, chat, settings, onError, onStarted, variant }) {
   const [confirm, setConfirm] = useState(null) // provider waiting for "start a new one?"
   const { button, thing } = CHAT[kind]
@@ -128,13 +131,18 @@ function AiChat({ mr, kind, chat }) {
       <Stack spacing={2}>
         <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
           <Typography variant="h6">{CHAT[kind].title} ({chat.provider})</Typography>
+          {chat.auto && <Chip size="small" label="Automatic" title="Started on its own when this MR arrived" />}
           {chat.busy && <CircularProgress size={18} />}
           {chat.busy && <Button size="small" onClick={() => window.api.cancelChat(mr, kind)}>Cancel</Button>}
         </Stack>
         {chat.messages.map((m, i) => m.role === 'user'
           ? <Box key={i} sx={{ p: 1, borderRadius: 1, bgcolor: 'action.hover', alignSelf: 'flex-end' }}><Typography variant="body2">{m.text}</Typography></Box>
           : <Md key={i}>{m.text}</Md>)}
-        {chat.busy && <Typography variant="body2" color="text.secondary">{chat.messages.length ? 'Thinking…' : CHAT[kind].first}</Typography>}
+        {chat.busy && (
+          <Typography variant="body2" color="text.secondary">
+            {chat.queued ? 'Waiting for another AI review to finish…' : chat.messages.length ? 'Thinking…' : CHAT[kind].first}
+          </Typography>
+        )}
         {chat.error && <Alert severity="error">{chat.error}</Alert>}
         {chat.session && (
           <Stack direction="row" spacing={1} component="form" onSubmit={send}>
@@ -644,7 +652,7 @@ function Overview({ mr, details, chats, settings, onChanged, onError }) {
 
 // What the page assumes until the main process says otherwise. The token itself never comes to the page;
 // hasToken only says whether one is saved, so the field can be left blank to keep it.
-const SETTINGS = { host: 'https://gitlab.com', hasToken: false, claude: true, codex: true, preferred: 'claude', sound: true }
+const SETTINGS = { host: 'https://gitlab.com', hasToken: false, claude: true, codex: true, preferred: 'claude', auto: true, sound: true }
 
 function Section({ title, children }) {
   return (
@@ -668,7 +676,7 @@ function SettingsPage({ settings, first, onClose }) {
     setSaving(true)
     setError(null)
     // an empty token keeps the saved one
-    window.api.saveSettings({ host: draft.host, token, claude: draft.claude, codex: draft.codex, preferred: draft.preferred, sound: draft.sound })
+    window.api.saveSettings({ host: draft.host, token, claude: draft.claude, codex: draft.codex, preferred: draft.preferred, auto: draft.auto, sound: draft.sound })
       .then(() => { setToken(''); onClose() }, e => setError(errText(e)))
       .finally(() => setSaving(false))
   }
@@ -708,6 +716,9 @@ function SettingsPage({ settings, first, onClose }) {
                 </RadioGroup>
               </Box>
             )}
+            {toggle('auto', 'Review new MRs automatically', autoReviewer(draft)
+              ? `Each merge request that arrives for you is reviewed by ${autoReviewer(draft).name} straight away, so the findings are waiting when you open it. One at a time, and nothing is posted to GitLab until you press Post review.`
+              : 'Each merge request that arrives for you is reviewed straight away, so the findings are waiting when you open it.')}
             {!draft.claude && !draft.codex && <Alert severity="warning">With both off, MRs cannot be reviewed or explained by AI.</Alert>}
           </Section>
           <Section title="Notifications">

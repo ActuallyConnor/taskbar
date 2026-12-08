@@ -2,8 +2,8 @@ import { app, BrowserWindow, ipcMain, Menu, Notification, safeStorage, shell } f
 import fs from 'node:fs'
 import path from 'node:path'
 import { applyMoves, approve, changes, comment, details, fetchBoard, findLine, note, reply, resolve } from './gitlab.js'
-import { ask, chatCardId, chatKey, explainPrompt, parseComments, postPrompt, reviewPrompt } from './reviewer.js'
-import { forPage, merge, withDefaults } from './settings.js'
+import { ask, chatCardId, chatKey, explainPrompt, parseComments, postPrompt, queue, reviewPrompt } from './reviewer.js'
+import { forPage, merge, reviewer, withDefaults } from './settings.js'
 import { execFileSync } from 'node:child_process'
 
 // keep the data folder named after the package, so the rename does not lose the saved token and reviews
@@ -65,7 +65,7 @@ function loadChats() {
     return new Map(Object.entries(saved).map(([key, r]) => [
       key.includes(':') ? key : chatKey(key, 'review'), // chats saved before explanations existed were all reviews
       // a turn that was running when the app quit is gone; say so instead of spinning forever
-      { ...r, busy: false, error: r.busy ? 'Stopped when the app quit. Try again.' : r.error },
+      { ...r, busy: false, queued: false, error: r.busy ? 'Stopped when the app quit. Try again.' : r.error },
     ]))
   } catch {
     return new Map()
@@ -114,7 +114,8 @@ function notify(board) {
     for (const c of cards) {
       const was = seen.get(c.id)
       if (ALERT.has(c.status) && !ALERT.has(was)) push(c, c.status)
-      else if (!was && board.reviewing.includes(c)) push(c, 'Review requested')
+      // a new MR to review: tell you, and (unless turned off) have the AI read it before you do
+      else if (!was && board.reviewing.includes(c)) (push(c, 'Review requested'), autoReview(c))
     }
   }
   seen = new Map(cards.map(c => [c.id, c.status]))
@@ -167,6 +168,8 @@ ipcMain.handle('settings:save', (_e, patch) => {
   const after = loadConfig()
   // a new token or host means a different board; do not notify for everything on it
   if (before?.host !== after.host || before?.token !== after.token) seen = null
+  // turning automatic reviews off stops the ones that have not started
+  if (!loadSettings().auto) autoQueue.keys().forEach(cancel)
   return refresh()
 })
 ipcMain.handle('refresh', refresh)
@@ -216,16 +219,17 @@ const running = new Map() // chatKey → AbortController of the turn in flight (
 const START = { review: reviewPrompt, explain: explainPrompt }
 const DONE = { review: ['AI review finished', 'AI review failed'], explain: ['Explanation ready', 'Explanation failed'] }
 
-// after (optional) turns the AI's reply into the text shown in the chat
+// after (optional) turns the AI's reply into the text shown in the chat. Resolves when the turn has finished.
 function turn(card, kind, prompt, after) {
   const key = chatKey(card.id, kind)
   const r = chats.get(key)
   const ctl = new AbortController()
   running.set(key, ctl)
   r.busy = true
+  r.queued = false // an automatic review stops waiting the moment its turn starts
   r.error = null
   sendChats()
-  ask(r.provider, prompt, r.session, ctl.signal)
+  return ask(r.provider, prompt, r.session, ctl.signal)
     .then(async ({ session, text }) => {
       r.session = session
       r.messages.push({ role: 'assistant', text: after ? await after(text) : text })
@@ -237,6 +241,36 @@ function turn(card, kind, prompt, after) {
       sendChats()
       if (!ctl.signal.aborted) push(card, DONE[kind][r.error ? 1 : 0])
     })
+}
+
+// Automatic reviews: an MR that arrives for you is reviewed with the preferred tool, so the findings are waiting when
+// you open it. "Review new MRs automatically" in Settings turns this off. Only MRs that turn up while the app is
+// running are reviewed, so a restart does not review the whole board at once.
+const autoQueue = queue(card => {
+  const key = chatKey(card.id, 'review')
+  // turned off while this one waited: forget it, so the card does not spin for a review that will not happen
+  if (!loadSettings().auto) return (chats.delete(key), sendChats())
+  return turn(card, 'review', START.review(card.url))
+})
+
+function autoReview(card) {
+  const settings = loadSettings()
+  if (!settings.auto) return
+  const provider = reviewer(settings)
+  if (!provider) return // both tools turned off in Settings
+  const key = chatKey(card.id, 'review')
+  if (chats.has(key)) return // reviewed already, or being reviewed right now
+  // busy from the moment it joins the queue, so the card spins and the AI review buttons stay disabled
+  chats.set(key, { provider, auto: true, messages: [], busy: true, queued: true })
+  autoQueue.add(key, card)
+  sendChats()
+}
+
+// Stops a turn part way through, or takes the MR out of the queue when its automatic review has not started yet.
+function cancel(key) {
+  const ctl = running.get(key)
+  if (ctl) return ctl.abort()
+  if (autoQueue.drop(key)) (chats.delete(key), sendChats())
 }
 
 ipcMain.handle('notifications:get', () => notifications)
@@ -261,7 +295,7 @@ ipcMain.handle('chat:start', (_e, mr, kind, provider) => {
   chats.set(key, { provider: chatProvider(provider), messages: [], busy: false })
   turn(c, kind, START[kind](c.url))
 })
-ipcMain.handle('chat:cancel', (_e, mr, kind) => running.get(chatKey(cardFor(mr).id, chatKind(kind)))?.abort())
+ipcMain.handle('chat:cancel', (_e, mr, kind) => cancel(chatKey(cardFor(mr).id, chatKind(kind))))
 ipcMain.handle('chat:ask', (_e, mr, kind, question) => {
   const c = cardFor(mr)
   const r = chats.get(chatKey(c.id, chatKind(kind)))

@@ -1,12 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { forPage, merge, withDefaults } from './settings.js'
+import { forPage, merge, reviewer, withDefaults } from './settings.js'
 
 test('withDefaults fills in a config saved before settings existed', () => {
   assert.deepEqual(withDefaults({ host: 'https://gitlab.example.com', token: 'abc' }), {
-    host: 'https://gitlab.example.com', token: 'abc', claude: true, codex: true, preferred: 'claude', sound: true,
+    host: 'https://gitlab.example.com', token: 'abc', claude: true, codex: true, preferred: 'claude', auto: true, sound: true,
   })
-  assert.deepEqual(withDefaults(null), { host: 'https://gitlab.com', token: '', claude: true, codex: true, preferred: 'claude', sound: true })
+  assert.deepEqual(withDefaults(null), { host: 'https://gitlab.com', token: '', claude: true, codex: true, preferred: 'claude', auto: true, sound: true })
+  // automatic reviews are on unless you turned them off
+  assert.equal(withDefaults({ token: 'abc', auto: false }).auto, false)
   // a switch turned off stays off
   assert.equal(withDefaults({ token: 'abc', codex: false }).codex, false)
   assert.equal(withDefaults({ token: 'abc', preferred: 'codex' }).preferred, 'codex')
@@ -24,8 +26,19 @@ test('merge keeps the saved token when the page sends none', () => {
 test('merge changes only what the page sent', () => {
   const old = withDefaults({ token: 'saved', claude: false })
   assert.deepEqual(merge(old, { claude: true, sound: false }), {
-    host: 'https://gitlab.com', token: 'saved', claude: true, codex: true, preferred: 'claude', sound: false,
+    host: 'https://gitlab.com', token: 'saved', claude: true, codex: true, preferred: 'claude', auto: true, sound: false,
   })
+  assert.equal(merge(old, { auto: false }).auto, false)
+})
+
+test('reviewer picks the tool an automatic review runs', () => {
+  assert.equal(reviewer(withDefaults({ token: 'saved' })), 'claude')
+  assert.equal(reviewer(withDefaults({ token: 'saved', preferred: 'codex' })), 'codex')
+  // the preferred tool is turned off, so the other one does the review
+  assert.equal(reviewer(withDefaults({ token: 'saved', preferred: 'codex', codex: false })), 'claude')
+  assert.equal(reviewer(withDefaults({ token: 'saved', claude: false })), 'codex')
+  // nothing to review with
+  assert.equal(reviewer(withDefaults({ token: 'saved', claude: false, codex: false })), null)
 })
 
 test('merge takes the preferred reviewer, and keeps it when that tool is turned off', () => {
@@ -46,6 +59,6 @@ test('merge checks the host and the token', () => {
 
 test('forPage leaves the token out', () => {
   const page = forPage(withDefaults({ token: 'secret', sound: false }))
-  assert.deepEqual(page, { host: 'https://gitlab.com', hasToken: true, claude: true, codex: true, preferred: 'claude', sound: false })
+  assert.deepEqual(page, { host: 'https://gitlab.com', hasToken: true, claude: true, codex: true, preferred: 'claude', auto: true, sound: false })
   assert.equal(forPage(withDefaults(null)).hasToken, false)
 })
