@@ -63,16 +63,52 @@ const card = (mr, status) => ({
   status,
 })
 
-const client = ({ host, token }) => async (path, method = 'GET', body) => {
-  const res = await fetch(`${host}/api/v4${path}`, {
-    method,
-    headers: { 'PRIVATE-TOKEN': token, ...(body && { 'Content-Type': 'application/json' }) },
-    body: body && JSON.stringify(body),
-  })
+// fetch's own "fetch failed" says nothing; the reason (DNS, refused, reset, certificate, timeout) is in its cause,
+// which can be an AggregateError when every address of the host failed.
+export function networkError(e, host) {
+  const cause = e.cause?.errors?.[0] ?? e.cause
+  const { message = '', code = '' } = cause ?? {}
+  const detail = message && code && !message.includes(code) ? `${message} (${code})` : message || code || e.message
+  return new Error(`Could not reach ${new URL(host).host}: ${detail}`)
+}
+
+// Runs at most `max` of the calls at once; the rest wait their turn. A board load asks for every MR's notes together,
+// and a VPN or proxy can drop a burst like that (most connections then fail with ETIMEDOUT).
+export function limiter(max) {
+  let active = 0
+  const waiting = []
+  return async fn => {
+    if (active < max) active++
+    else await new Promise(resolve => waiting.push(resolve)) // the finishing call hands its place straight over
+    try { return await fn() } finally { const next = waiting.shift(); next ? next() : active-- }
+  }
+}
+const limit = limiter(6)
+
+// The connection never opened, so nothing reached GitLab and the request is safe to send again, even a POST
+export const notConnected = e => e.cause?.syscall === 'connect' || e.cause?.code === 'UND_ERR_CONNECT_TIMEOUT' ||
+  (e.cause?.errors ?? []).some(c => c.syscall === 'connect')
+const RETRY_MS = [500, 2000]
+
+const client = ({ host, token }) => (path, method = 'GET', body) => limit(async () => {
+  let res
+  for (let attempt = 0; ; attempt++) {
+    try {
+      res = await fetch(`${host}/api/v4${path}`, {
+        method,
+        headers: { 'PRIVATE-TOKEN': token, ...(body && { 'Content-Type': 'application/json' }) },
+        body: body && JSON.stringify(body),
+      })
+      break
+    } catch (e) {
+      if (attempt >= RETRY_MS.length || !notConnected(e)) throw networkError(e, host)
+      await new Promise(resolve => setTimeout(resolve, RETRY_MS[attempt]))
+    }
+  }
   if (res.status === 403 && method !== 'GET') throw new Error('Your token cannot do this. Make a token with the api scope.')
   if (!res.ok) throw new Error(`GitLab returned ${res.status} for ${path.split('?')[0]}`)
   return res.json()
-}
+})
 
 export const approve = (config, projectId, iid) => client(config)(`/projects/${projectId}/merge_requests/${iid}/approve`, 'POST')
 

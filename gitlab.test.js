@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { applyMoves, reviewStatus, myStatus, parseDiff, lineCode, findLine, push } from './gitlab.js'
+import { applyMoves, reviewStatus, myStatus, parseDiff, lineCode, findLine, push, networkError, limiter, notConnected } from './gitlab.js'
 
 const me = { id: 1, username: 'me' }
 const author = { id: 2 }
@@ -90,4 +90,46 @@ test('push reads the commit lines from a GitLab system note', () => {
     body: 'added 2 commits\n\n<ul><li>abc1234 - Fix &amp; test</li><li>def5678 - Use &lt;b&gt;</li></ul>\n\n[Compare with previous version](/x)' })
   assert.equal(p.summary, 'added 2 commits')
   assert.deepEqual(p.commits, ['abc1234 - Fix & test', 'def5678 - Use <b>'])
+})
+
+test('networkError says why GitLab could not be reached', () => {
+  const failed = cause => Object.assign(new TypeError('fetch failed'), { cause })
+  const host = 'https://gitlab.com'
+  assert.equal(networkError(failed(Object.assign(new Error('getaddrinfo ENOTFOUND gitlab.com'), { code: 'ENOTFOUND' })), host).message,
+    'Could not reach gitlab.com: getaddrinfo ENOTFOUND gitlab.com')
+  // a message without its code gets the code added
+  assert.equal(networkError(failed(Object.assign(new Error('unable to get local issuer certificate'), { code: 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY' })), host).message,
+    'Could not reach gitlab.com: unable to get local issuer certificate (UNABLE_TO_GET_ISSUER_CERT_LOCALLY)')
+  // every address failed: the first one's reason
+  const refused = Object.assign(new Error('connect ECONNREFUSED 1.2.3.4:443'), { code: 'ECONNREFUSED' })
+  assert.equal(networkError(failed(new AggregateError([refused])), host).message, 'Could not reach gitlab.com: connect ECONNREFUSED 1.2.3.4:443')
+  // no cause at all
+  assert.equal(networkError(new TypeError('fetch failed'), 'https://gitlab.example.com:8443').message, 'Could not reach gitlab.example.com:8443: fetch failed')
+})
+
+test('limiter runs at most max calls at once and runs them all', async () => {
+  const limit = limiter(2)
+  let running = 0, most = 0
+  const job = i => limit(async () => {
+    most = Math.max(most, ++running)
+    await new Promise(resolve => setTimeout(resolve, 5))
+    running--
+    if (i === 3) throw new Error('boom')
+    return i
+  })
+  const results = await Promise.allSettled([0, 1, 2, 3, 4, 5].map(job))
+  assert.equal(most, 2)
+  assert.deepEqual(results.map(r => r.value ?? r.reason.message), [0, 1, 2, 'boom', 4, 5])
+})
+
+test('notConnected only when the connection never opened', async () => {
+  // a real refused connection, to check the shape Node gives it
+  const refused = await fetch('http://127.0.0.1:59999/').catch(e => e)
+  assert.equal(notConnected(refused), true)
+  const failed = cause => Object.assign(new TypeError('fetch failed'), { cause })
+  assert.equal(notConnected(failed(Object.assign(new Error('connect ETIMEDOUT 1.2.3.4:443'), { code: 'ETIMEDOUT', syscall: 'connect' }))), true)
+  assert.equal(notConnected(failed(new AggregateError([Object.assign(new Error('x'), { syscall: 'connect' })]))), true)
+  // the request may have reached GitLab: not safe to send again
+  assert.equal(notConnected(failed(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET', syscall: 'read' }))), false)
+  assert.equal(notConnected(new TypeError('fetch failed')), false)
 })
