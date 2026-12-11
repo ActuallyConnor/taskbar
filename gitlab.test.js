@@ -1,6 +1,7 @@
 import { test } from 'node:test'
+import http from 'node:http'
 import assert from 'node:assert/strict'
-import { applyMoves, reviewStatus, myStatus, parseDiff, lineCode, findLine, push } from './gitlab.js'
+import { applyMoves, reviewStatus, myStatus, parseDiff, lineCode, findLine, push, networkError, limiter, notConnected, fetchBoard, approve } from './gitlab.js'
 
 const me = { id: 1, username: 'me' }
 const author = { id: 2 }
@@ -90,4 +91,113 @@ test('push reads the commit lines from a GitLab system note', () => {
     body: 'added 2 commits\n\n<ul><li>abc1234 - Fix &amp; test</li><li>def5678 - Use &lt;b&gt;</li></ul>\n\n[Compare with previous version](/x)' })
   assert.equal(p.summary, 'added 2 commits')
   assert.deepEqual(p.commits, ['abc1234 - Fix & test', 'def5678 - Use <b>'])
+})
+
+test('networkError says why GitLab could not be reached', () => {
+  const failed = cause => Object.assign(new TypeError('fetch failed'), { cause })
+  const host = 'https://gitlab.com'
+  assert.equal(networkError(failed(Object.assign(new Error('getaddrinfo ENOTFOUND gitlab.com'), { code: 'ENOTFOUND' })), host).message,
+    'Could not reach gitlab.com: getaddrinfo ENOTFOUND gitlab.com')
+  // a message without its code gets the code added
+  assert.equal(networkError(failed(Object.assign(new Error('unable to get local issuer certificate'), { code: 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY' })), host).message,
+    'Could not reach gitlab.com: unable to get local issuer certificate (UNABLE_TO_GET_ISSUER_CERT_LOCALLY)')
+  // every address failed: the first one's reason
+  const refused = Object.assign(new Error('connect ECONNREFUSED 1.2.3.4:443'), { code: 'ECONNREFUSED' })
+  assert.equal(networkError(failed(new AggregateError([refused])), host).message, 'Could not reach gitlab.com: connect ECONNREFUSED 1.2.3.4:443')
+  // no cause at all
+  assert.equal(networkError(new TypeError('fetch failed'), 'https://gitlab.example.com:8443').message, 'Could not reach gitlab.example.com:8443: fetch failed')
+})
+
+test('limiter runs at most max calls at once and runs them all', async () => {
+  const limit = limiter(2)
+  let running = 0, most = 0
+  const job = i => limit(async () => {
+    most = Math.max(most, ++running)
+    await new Promise(resolve => setTimeout(resolve, 5))
+    running--
+    if (i === 3) throw new Error('boom')
+    return i
+  })
+  const results = await Promise.allSettled([0, 1, 2, 3, 4, 5].map(job))
+  assert.equal(most, 2)
+  assert.deepEqual(results.map(r => r.value ?? r.reason.message), [0, 1, 2, 'boom', 4, 5])
+})
+
+test('notConnected only when the connection never opened', async () => {
+  // a real refused connection, to check the shape Node gives it
+  const refused = await fetch('http://127.0.0.1:59999/').catch(e => e)
+  assert.equal(notConnected(refused), true)
+  const failed = cause => Object.assign(new TypeError('fetch failed'), { cause })
+  assert.equal(notConnected(failed(Object.assign(new Error('connect ETIMEDOUT 1.2.3.4:443'), { code: 'ETIMEDOUT', syscall: 'connect' }))), true)
+  assert.equal(notConnected(failed(new AggregateError([Object.assign(new Error('x'), { syscall: 'connect' })]))), true)
+  // the request may have reached GitLab: not safe to send again
+  assert.equal(notConnected(failed(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET', syscall: 'read' }))), false)
+  assert.equal(notConnected(new TypeError('fetch failed')), false)
+})
+
+// A fake GitLab on localhost: handler(req, res) answers each request; resolves to its config and a close function
+const fakeGitLab = handler => new Promise(resolve => {
+  const server = http.createServer(handler)
+  server.listen(0, '127.0.0.1', () => resolve({
+    config: { host: `http://127.0.0.1:${server.address().port}`, token: 't' },
+    close: () => new Promise(done => (server.closeAllConnections(), server.close(done))),
+  }))
+})
+const json = (res, body, status = 200) => (res.writeHead(status, { 'Content-Type': 'application/json' }), res.end(JSON.stringify(body)))
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+test('a failed board load starts no more of its queued requests', async () => {
+  const mr = i => ({ id: i, project_id: 1, iid: i, title: `MR ${i}`, web_url: '', references: { full: `g/p!${i}` }, author: { id: 1 },
+    reviewers: [], description: '', updated_at: '2026-12-01T00:00:00Z', draft: false })
+  let notesStarted = 0
+  const gitlab = await fakeGitLab(async (req, res) => {
+    const url = new URL(req.url, 'http://x')
+    if (url.pathname === '/api/v4/user') return json(res, { id: 1, username: 'me' })
+    if (url.pathname === '/api/v4/merge_requests') return json(res, url.searchParams.get('author_id') && url.searchParams.get('state') === 'opened' ? Array.from({ length: 14 }, (_, i) => mr(i + 1)) : [])
+    if (url.pathname.endsWith('/notes')) {
+      if (++notesStarted === 1) return json(res, { message: 'boom' }, 500)
+      await sleep(30)
+      return json(res, [])
+    }
+    json(res, {}, 404)
+  })
+  try {
+    await assert.rejects(fetchBoard(gitlab.config), /GitLab returned 500/)
+    await sleep(300)
+    // 6 run at once, so only the first 6 had been sent when one failed; the other 8 of the 14 never go out
+    assert.ok(notesStarted <= 6, `${notesStarted} notes requests reached GitLab after the board load failed`)
+  } finally { await gitlab.close() }
+})
+
+test('a connection lost while reading the body names the host and is not sent again', async () => {
+  let requests = 0
+  const gitlab = await fakeGitLab((req, res) => {
+    requests++
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '100' })
+    res.write('{"id":')
+    setTimeout(() => res.socket.destroy(), 10)
+  })
+  try {
+    const host = new URL(gitlab.config.host).host
+    await assert.rejects(approve(gitlab.config, 1, 2), e => e.message.startsWith(`Lost the connection to ${host}: `))
+    assert.equal(requests, 1)
+  } finally { await gitlab.close() }
+})
+
+test('limiter drops a waiting call when its signal aborts, and lets the next one in', async () => {
+  const limit = limiter(1)
+  const cancel = new AbortController()
+  let release
+  const first = limit(() => new Promise(resolve => (release = resolve)))
+  let ranCancelled = false
+  const cancelled = limit(async () => { ranCancelled = true }, cancel.signal)
+  const after = limit(async () => 'after')
+  cancel.abort(new Error('board failed'))
+  await assert.rejects(cancelled, /board failed/)
+  release('first')
+  assert.equal(await first, 'first')
+  assert.equal(await after, 'after')
+  assert.equal(ranCancelled, false)
+  // a call made with an already aborted signal never queues
+  await assert.rejects(limit(async () => {}, cancel.signal), /board failed/)
 })
