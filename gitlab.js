@@ -63,23 +63,33 @@ const card = (mr, status) => ({
   status,
 })
 
-// fetch's own "fetch failed" says nothing; the reason (DNS, refused, reset, certificate, timeout) is in its cause,
-// which can be an AggregateError when every address of the host failed.
-export function networkError(e, host) {
+// fetch's own "fetch failed" (or "terminated", when the body stops arriving) says nothing; the reason (DNS, refused,
+// reset, certificate, timeout) is in its cause, which can be an AggregateError when every address of the host failed.
+export function networkError(e, host, lead = 'Could not reach') {
   const cause = e.cause?.errors?.[0] ?? e.cause
   const { message = '', code = '' } = cause ?? {}
   const detail = message && code && !message.includes(code) ? `${message} (${code})` : message || code || e.message
-  return new Error(`Could not reach ${new URL(host).host}: ${detail}`)
+  return new Error(`${lead} ${new URL(host).host}: ${detail}`)
 }
 
 // Runs at most `max` of the calls at once; the rest wait their turn. A board load asks for every MR's notes together,
 // and a VPN or proxy can drop a burst like that (most connections then fail with ETIMEDOUT).
+// A call waiting with an aborted signal leaves the queue at once, rejected with the signal's reason, and never runs.
 export function limiter(max) {
   let active = 0
   const waiting = []
-  return async fn => {
+  return async (fn, signal) => {
+    signal?.throwIfAborted()
     if (active < max) active++
-    else await new Promise(resolve => waiting.push(resolve)) // the finishing call hands its place straight over
+    else {
+      // the finishing call hands its place straight over, so `active` stays as it is
+      await new Promise((resolve, reject) => {
+        const go = () => (signal?.removeEventListener('abort', leave), resolve())
+        const leave = () => (waiting.splice(waiting.indexOf(go), 1), reject(signal.reason))
+        waiting.push(go)
+        signal?.addEventListener('abort', leave, { once: true })
+      })
+    }
     try { return await fn() } finally { const next = waiting.shift(); next ? next() : active-- }
   }
 }
@@ -90,7 +100,14 @@ export const notConnected = e => e.cause?.syscall === 'connect' || e.cause?.code
   (e.cause?.errors ?? []).some(c => c.syscall === 'connect')
 const RETRY_MS = [500, 2000]
 
-const client = ({ host, token }) => (path, method = 'GET', body) => limit(async () => {
+// group: an AbortController shared by requests that only make sense together (see `together`). Aborting it cancels
+// them, whether still queued, being sent or having their answer read, and any of them failing aborts it.
+const client = ({ host, token }, group) => (path, method = 'GET', body) => limit(async () => {
+  // before this request's place in the queue is handed on, so no request of the group starts in it
+  try { return await request(host, token, path, method, body, group?.signal) } catch (e) { group?.abort(e); throw e }
+}, group?.signal)
+
+async function request(host, token, path, method, body, signal) {
   let res
   for (let attempt = 0; ; attempt++) {
     try {
@@ -98,17 +115,32 @@ const client = ({ host, token }) => (path, method = 'GET', body) => limit(async 
         method,
         headers: { 'PRIVATE-TOKEN': token, ...(body && { 'Content-Type': 'application/json' }) },
         body: body && JSON.stringify(body),
+        signal,
       })
       break
     } catch (e) {
+      if (signal?.aborted) throw signal.reason
       if (attempt >= RETRY_MS.length || !notConnected(e)) throw networkError(e, host)
       await new Promise(resolve => setTimeout(resolve, RETRY_MS[attempt]))
     }
   }
   if (res.status === 403 && method !== 'GET') throw new Error('Your token cannot do this. Make a token with the api scope.')
   if (!res.ok) throw new Error(`GitLab returned ${res.status} for ${path.split('?')[0]}`)
-  return res.json()
-})
+  // The answer can stop arriving after its headers. Not sent again: GitLab has already handled the request.
+  let text
+  try { text = await res.text() } catch (e) {
+    if (signal?.aborted) throw signal.reason
+    throw networkError(e, host, 'Lost the connection to')
+  }
+  return JSON.parse(text)
+}
+
+// Requests that only make sense together, such as a board load: when one fails, the rest are cancelled, so the ones
+// still queued never start and do not hold up the next refresh or what you click behind work nobody will use.
+async function together(config, run) {
+  const group = new AbortController()
+  try { return await run(client(config, group)) } catch (e) { group.abort(e); throw e }
+}
 
 export const approve = (config, projectId, iid) => client(config)(`/projects/${projectId}/merge_requests/${iid}/approve`, 'POST')
 
@@ -124,10 +156,9 @@ export const push = n => ({
 
 // Comment threads (system notes dropped), commit pushes and who has approved, for the sidebar and full view.
 export async function details(config, projectId, iid) {
-  const api = client(config)
   const p = `/projects/${projectId}/merge_requests/${iid}`
   // ponytail: first 100 threads only; paginate if MRs get that busy
-  const [approvals, discussions] = await Promise.all([api(`${p}/approvals`), api(`${p}/discussions?per_page=100`)])
+  const [approvals, discussions] = await together(config, api => Promise.all([api(`${p}/approvals`), api(`${p}/discussions?per_page=100`)]))
   const threads = discussions
     .map(d => ({
       id: d.id,
@@ -165,10 +196,9 @@ export function parseDiff(diff) {
 const fileStatus = d => d.new_file ? 'added' : d.deleted_file ? 'deleted' : d.renamed_file ? 'renamed' : 'modified'
 
 export async function changes(config, projectId, iid) {
-  const api = client(config)
   const p = `/projects/${projectId}/merge_requests/${iid}`
   // ponytail: first 100 files only; paginate if MRs get that big. /diffs needs GitLab 15.7+.
-  const [mr, diffs] = await Promise.all([api(p), api(`${p}/diffs?per_page=100`)])
+  const [mr, diffs] = await together(config, api => Promise.all([api(p), api(`${p}/diffs?per_page=100`)]))
   return {
     refs: mr.diff_refs,
     files: diffs.map(d => ({
@@ -217,8 +247,9 @@ export const reply = (config, projectId, iid, discussionId, body) =>
 export const resolve = (config, projectId, iid, discussionId, resolved) =>
   client(config)(`/projects/${projectId}/merge_requests/${iid}/discussions/${discussionId}?resolved=${!!resolved}`, 'PUT')
 
-export async function fetchBoard(config) {
-  const api = client(config)
+export const fetchBoard = config => together(config, board)
+
+async function board(api) {
   const me = await api('/user')
   const q = 'state=opened&scope=all&per_page=100'
   // ponytail: your last 100 merged MRs only
